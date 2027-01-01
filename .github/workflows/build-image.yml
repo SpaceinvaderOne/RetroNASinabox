@@ -13,32 +13,26 @@ permissions:
 jobs:
   build:
     runs-on: ubuntu-24.04
-    # A hardware test run with /dev/kvm available took 13m15s.
-    # GitHub-hosted runners may not expose /dev/kvm, in which case QEMU
-    # falls back to TCG emulation, which is far slower. 180 minutes gives
-    # a wide margin over that fallback rather than just the KVM case.
-    timeout-minutes: 180
+    # A build takes about 20 minutes. This only stops one that has hung.
+    timeout-minutes: 90
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - name: Report whether KVM is available
-        # This must never fail the build: a slow TCG-emulated build is
-        # still a build. Whether GitHub-hosted runners expose /dev/kvm is
-        # unknown (spec §10's one remaining open question), so report
-        # what's actually there rather than assume either way.
+      - name: Check that KVM is available
+        # The build boots real VMs and QEMU is started with -enable-kvm, so
+        # without it nothing below can work.
         run: |
-          if [ -e /dev/kvm ]; then
-            echo "KVM present; the build will run at native speed."
-          else
-            echo "::warning::No /dev/kvm. QEMU will fall back to TCG emulation and this will be slow."
+          if [ ! -e /dev/kvm ]; then
+            echo "::error::This runner has no /dev/kvm, so the image can't be built."
+            exit 1
           fi
-          ls -l /dev/kvm || true
+          ls -l /dev/kvm
 
       - name: Install build dependencies
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            qemu-system-x86 qemu-utils xorriso ovmf xz-utils
+            qemu-system-x86 qemu-utils xorriso ovmf xz-utils fdisk e2fsprogs
 
       - name: Make /dev/kvm usable by this session
         # /dev/kvm on the runner is crw-rw---- root:kvm, and adding the
@@ -65,7 +59,7 @@ jobs:
 
       - name: Keep the build logs on failure
         if: failure()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: build-logs
           path: ${{ runner.temp }}/factory/*.log
@@ -73,16 +67,15 @@ jobs:
           retention-days: 7
 
       - name: Compress
-        # xz, not qemu-img -c: app/download.py decompresses with xz, and
-        # app/releases.py offers only assets ending .qcow2.xz. The container
-        # side is hardware-proven; the workflow conforms to it.
+        # xz, not qemu-img -c: the container unpacks the download with xz, and
+        # only offers files ending .qcow2.xz.
         run: |
           cd "${RUNNER_TEMP}/factory"
           xz -T0 -6 retronas.qcow2
           ls -lh retronas.qcow2.xz
 
       - name: Upload as a workflow artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: retronas-image
           path: ${{ runner.temp }}/factory/retronas.qcow2.xz
@@ -92,23 +85,26 @@ jobs:
         id: tag
         run: echo "tag=$(date -u +%Y.%m).${{ github.run_number }}" >> "$GITHUB_OUTPUT"
 
-      - name: Publish as a release
-        # Only in the canonical repository, and only on a schedule run or a
-        # manual dispatch -- the workflow also triggers on push to build/**
-        # with no branch filter, and a repository check alone would let the
-        # next ordinary commit publish a real public release. GitHub attaches
-        # the sha256 digest to the asset automatically; app/releases.py reads
-        # exactly that field.
+      - name: Publish as a pre-release
+        # Only from this repository, and never for a push: the workflow also
+        # runs whenever build/ changes, and that must only test the build.
+        #
+        # The container ignores pre-releases, so an image reaches nobody until
+        # it has been installed and tried, and then marked as a full release.
+        # GitHub adds the sha256 digest the container checks the download with.
         if: >-
           github.repository == 'SpaceinvaderOne/RetroNASinabox' &&
           (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
         env:
           GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.tag.outputs.tag }}
         run: |
           cd "${RUNNER_TEMP}/factory"
-          mv retronas.qcow2.xz "retronas-${{ steps.tag.outputs.tag }}.qcow2.xz"
-          gh release create "${{ steps.tag.outputs.tag }}" \
-            "retronas-${{ steps.tag.outputs.tag }}.qcow2.xz" \
+          mv retronas.qcow2.xz "retronas-v2-${TAG}.qcow2.xz"
+          sha256sum "retronas-v2-${TAG}.qcow2.xz"
+          gh release create "${TAG}" "retronas-v2-${TAG}.qcow2.xz" \
             --repo "${{ github.repository }}" \
-            --title "RetroNAS image ${{ steps.tag.outputs.tag }}" \
-            --notes "Monthly image build. Debian 13 + RetroNAS, installed and smoke-tested by CI. The container downloads and verifies this automatically -- there is nothing to download by hand."
+            --target "${{ github.sha }}" \
+            --prerelease \
+            --title "RetroNAS image ${TAG}" \
+            --notes "The VM image RetroNAS inabox installs, with Debian 13 and RetroNAS already set up. You don't need to download it yourself. The container fetches and checks it for you."

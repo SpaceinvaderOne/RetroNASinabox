@@ -1,7 +1,6 @@
 """Which Debian image the factory builds on, and proving it is that image.
 
-Two facts here were established by spiking on real hardware, and both look
-like needless complication until they bite:
+Two facts here look like needless complication until they bite:
 
 - The variant must be `genericcloud`. Debian's `nocloud` image contains no
   cloud-init whatsoever -- the name means "no cloud", not "the NoCloud
@@ -15,7 +14,7 @@ like needless complication until they bite:
 import hashlib
 from pathlib import Path
 
-SNAPSHOT_ID = "20260819-2575"
+SNAPSHOT_ID = "20261217-2695"
 VARIANT = "genericcloud"
 RELEASE = "trixie"
 DEBIAN_MAJOR = "13"

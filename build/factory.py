@@ -1,11 +1,12 @@
 """One build, end to end.
 
-Ordering matters and is the spec's: nothing boots until the download is proven
-to be Debian's, and nothing is publishable until the finished image has been
-booted on its own -- under UEFI, the way Unraid will boot it -- with no seed
-driving it.
+Ordering matters: nothing boots until the download is known to be Debian's, and
+nothing is publishable until the finished disk has been checked for leftovers
+and a copy of it has booted on its own -- under UEFI, the way Unraid will boot
+it -- with no seed driving it.
 """
 
+import hashlib
 import json
 import os
 import shutil
@@ -15,8 +16,9 @@ from pathlib import Path
 
 from app.proc import run
 from build import payload, seed, source
+from build.leftovers import leftovers
 from build.milestones import Outcome, booted_ok, read_console, tail
-from build.qemu import OVMF_VARS, Firmware
+from build.qemu import OVMF_VARS, DidNotPowerOff, Firmware
 from build.qemu import boot as qemu_boot
 
 PROVISION_TIMEOUT = 45 * 60.0
@@ -47,6 +49,11 @@ def _fetch_text(url: str) -> str:
         return response.read().decode()
 
 
+def _sha256(path: Path) -> str:
+    with path.open("rb") as handle:
+        return hashlib.file_digest(handle, "sha256").hexdigest()
+
+
 def build(
     workdir,
     *,
@@ -58,6 +65,7 @@ def build(
     runner=run,
     booter=qemu_boot,
     copier=shutil.copyfile,
+    inspector=leftovers,
 ) -> BuildResult:
     workdir = Path(workdir)
     workdir.mkdir(parents=True, exist_ok=True)
@@ -96,11 +104,21 @@ def build(
     seed.write_seed(seed_dir, payload.provision_script(retronas_ref), f"build-{snapshot_id}")
     seed_iso = seed.build_iso(seed_dir, workdir / "seed.iso", runner=runner)
 
-    console = booter(image, seed_iso, firmware=Firmware.BIOS, timeout=PROVISION_TIMEOUT)
+    console_log = workdir / "provision-console.log"
+    try:
+        console = booter(
+            image,
+            seed_iso,
+            firmware=Firmware.BIOS,
+            timeout=PROVISION_TIMEOUT,
+            must_power_off=True,
+        )
+    except DidNotPowerOff as err:
+        console_log.write_text(err.console)
+        raise
     # Persist the whole console before judging it. The tail alone is not enough
     # to debug a 45-minute build: cloud-init's poweroff sequence is ~20 lines,
     # so it pushes the failure and its cause out of any short tail.
-    console_log = workdir / "provision-console.log"
     console_log.write_text(console)
     outcome = read_console(console)
     if outcome is not Outcome.SUCCEEDED:
@@ -137,11 +155,14 @@ def build(
             f"the flattened image still has a backing file: {info['backing-filename']}"
         )
 
+    shared = inspector(image, workdir)
+    if shared:
+        raise BuildFailed(f"every VM would share these from the image: {', '.join(shared)}")
+
     # The finished image must come up unaided, under the firmware Unraid
     # uses, with no seed driving it. The Debian base is deleted here, before
-    # this boot rather than after, so the boot reproduces the real failure
-    # exactly: a real Unraid server never had the base image at all, only
-    # the flattened artifact. If the flatten above missed a backing-file
+    # this boot rather than after, because a user's server never has the base
+    # image at all, only the flattened one. If the flatten above missed a backing-file
     # reference, this is where that would surface.
     base.unlink()
 
@@ -154,7 +175,21 @@ def build(
         # here, a copier call returning at all) is not proof a file was
         # written, and the smoke boot below depends on this path existing.
         raise BuildFailed(f"the NVRAM copy at {nvram} was not created")
-    smoke = booter(image, None, firmware=Firmware.UEFI, nvram=nvram, timeout=SMOKE_TIMEOUT)
+
+    # Booted through a throwaway overlay, never directly: a first boot writes a
+    # machine ID and a Cockpit key, and those must be made on the user's server.
+    published = _sha256(image)
+    throwaway = workdir / "smoke.qcow2"
+    throwaway.unlink(missing_ok=True)
+    code, _out, err = runner(
+        ["qemu-img", "create", "-q", "-f", "qcow2", "-b", str(image), "-F", "qcow2", str(throwaway)]
+    )
+    if code != 0 or not throwaway.exists():
+        raise BuildFailed(f"could not create the smoke test's overlay: {err.strip()}")
+    smoke = booter(throwaway, None, firmware=Firmware.UEFI, nvram=nvram, timeout=SMOKE_TIMEOUT)
+    throwaway.unlink()
+    if _sha256(image) != published:
+        raise BuildFailed("the smoke test changed the image it was testing")
     if not booted_ok(smoke):
         raise BuildFailed(f"the finished image did not boot unaided under UEFI:\n{tail(smoke)}")
 

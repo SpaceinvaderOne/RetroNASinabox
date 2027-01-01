@@ -6,7 +6,7 @@ from pathlib import Path
 from app.proc import NOT_EXECUTABLE_EXIT_CODE, run
 
 # Debian 13's ovmf package ships the 4M variants; there is no OVMF_CODE.fd.
-# Verified on hardware -- the earlier path made QEMU refuse to start at all.
+# Naming that one makes QEMU refuse to start at all.
 OVMF_CODE = "/usr/share/OVMF/OVMF_CODE_4M.fd"
 OVMF_VARS = "/usr/share/OVMF/OVMF_VARS_4M.fd"
 
@@ -18,6 +18,14 @@ class Firmware(StrEnum):
 
 class QemuError(Exception):
     """QEMU could not be started."""
+
+
+class DidNotPowerOff(QemuError):
+    """The VM was still running at the deadline. Carries what it printed."""
+
+    def __init__(self, message: str, console: str):
+        super().__init__(message)
+        self.console = console
 
 
 def boot_argv(
@@ -32,8 +40,8 @@ def boot_argv(
 ) -> list[str]:
     argv = [
         "qemu-system-x86_64",
-        # Never optional: without KVM this silently drops to TCG emulation and
-        # a two-minute build becomes twenty.
+        # Never optional: QEMU would otherwise emulate the CPU, far too slowly
+        # to finish a build.
         "-enable-kvm",
         "-m",
         str(memory_mib),
@@ -65,6 +73,7 @@ def boot(
     *,
     firmware: Firmware = Firmware.BIOS,
     timeout: float,
+    must_power_off: bool = False,
     runner=run,
     **kwargs,
 ) -> str:
@@ -73,9 +82,14 @@ def boot(
     A boot that hits the deadline still returns its log -- a partial console is
     evidence, and build.milestones decides what it proves. Only a QEMU that
     could not start at all raises, because then there is nothing to judge.
+
+    `must_power_off` is for a boot whose disk is kept: one killed part-way
+    through shutting down can leave the filesystem unwritten.
     """
     argv = boot_argv(disk, seed, firmware=firmware, **kwargs)
     code, out, err = runner(argv, timeout=timeout)
     if code == NOT_EXECUTABLE_EXIT_CODE:
         raise QemuError(err.strip() or "qemu-system-x86_64 could not be run")
+    if must_power_off and code != 0:
+        raise DidNotPowerOff(f"the VM did not power itself off (exit {code}): {err.strip()}", out)
     return out

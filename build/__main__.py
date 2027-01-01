@@ -4,6 +4,7 @@ import argparse
 import sys
 
 from build.factory import BuildFailed, build
+from build.leftovers import InspectError
 from build.qemu import QemuError
 from build.seed import SeedError
 from build.source import SNAPSHOT_ID, ChecksumMismatch, ChecksumMissing
@@ -28,6 +29,7 @@ def main(argv: list[str] | None = None) -> int:
         ChecksumMissing,
         SeedError,
         QemuError,
+        InspectError,
         OSError,
     ) as err:
         print(f"Build failed: {err}")
